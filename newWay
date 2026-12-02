@@ -1,169 +1,90 @@
-function OnePortalAccessSync(ctx, bcContact) {
-    // Inicjujemy obiekt zwrotny (zgodnie ze standardem, jakiego oczekiwały Twoje skrypty)
-    var result = {
-        profileId: "",
-        multipartyCompany: ""
-    };
+# Przywracanie Workflow Policies w Sieblu (Oracle `FLASHBACK TABLE`)
 
-    var psRestBody = null;
-    var psRelatedParties = null;
-    var sProfileId = "";
-    var sAccountContactIntegrationIdFromProfile = "";
+Instrukcja krok po kroku, jak cofnąć wyłącznie tabele Workflow Policies (`S_ESCL_*`) do wybranego momentu w czasie przy użyciu Oracle `FLASHBACK TABLE` z poziomu użytkownika `SIEBEL` — bez udziału DBA i bez cofania całej bazy danych.
 
-    try {
-        fnLog("--------------------------------------------------");
-        fnLog("| SYNC ONE PORTAL PROFILE - START                |");
-        fnLog("--------------------------------------------------");
+> **Uwaga:** Workflow Policies to dane administracyjne, a nie obiekty Repozytorium. Cofnięcie tabel `S_ESCL_*` nie naruszy Repozytorium ani Workspaces.  
+> Polecenie `FLASHBACK TABLE` przywraca **wszystkie** wiersze w wymienionych tabelach do wskazanego znacznika czasu, zakłada krótką blokadę na tabelach i wykonuje automatyczny `COMMIT`. Zrób to przed wygaśnięciem okna `UNDO_RETENTION`.
 
-        if (!bcContact) {
-            throw new Error("Funkcja SyncOnePortalProfile wymaga przekazania aktywnego bcContact!");
-        }
+---
 
-        // Zbieramy dane z Kontaktu do lokalnych zmiennych
-        var accountIntId = bcContact.GetFieldValue("Account Integration Id");
-        var ssoLogin     = bcContact.GetFieldValue("TMO SSO Login");
-        var contactId    = bcContact.GetFieldValue("Id");
-        var otpMsisdn    = bcContact.GetFieldValue("TMO OTP MSISDN");
-        var firstName    = bcContact.GetFieldValue("First Name");
-        var lastName     = bcContact.GetFieldValue("Last Name");
-        var loginMethod  = bcContact.GetFieldValue("TMO Login Method");
+## Krok 1: Sprawdzenie czasu serwera bazy i zmian w tabelach
 
-        fnLog("accountIntId : " + accountIntId);
-        fnLog("ssoLogin : " + ssoLogin);
-        fnLog("contactId : " + contactId);
-        fnLog("otpMsisdn : " + otpMsisdn);
-        fnLog("firstName : " + firstName);
-        fnLog("lastName : " + lastName);
-        fnLog("loginMethod : " + loginMethod);
+Najpierw sprawdź dokładny czas serwera bazy (strefa czasowa bazy może się różnić od czasu lokalnego) oraz upewnij się, czy nikt inny nie modyfikował tabel polis w ostatniej godzinie.
 
-        // 1. GET PROFILE - Sprawdzamy czy profil istnieje
-        ctx.ps.psWpmSyncIn = ctx.app.NewPropertySet();
-        ctx.ps.psWpmSyncOut = ctx.app.NewPropertySet();
+```sql
+-- 1. Dokładny czas bazy (do podstawienia w TO_TIMESTAMP)
+SELECT TO_CHAR(SYSTIMESTAMP, 'YYYY-MM-DD HH24:MI:SS TZR') AS DB_TIME FROM DUAL;
 
-        propertySetter(ctx.ps.psWpmSyncIn, [
-            { name: "Input_Fields", value: "id,status,username,loginMethod,relatedParties" },
-            { name: "Input_Query", value: "eq(contactMediums.medium.emailAddress,'" + ssoLogin + "')" },
-            { name: "ProcessName", value: "TMO profileManagement MAPI" }
-        ]);
+-- 2. Sprawdzenie, które tabele polis były modyfikowane w ostatnich 60 minutach
+SELECT 'S_ESCL_GROUP' AS TBL, COUNT(*) AS CNT FROM SIEBEL.S_ESCL_GROUP WHERE LAST_UPD > SYSDATE - 1/24
+UNION ALL
+SELECT 'S_ESCL_RULE',  COUNT(*) FROM SIEBEL.S_ESCL_RULE  WHERE LAST_UPD > SYSDATE - 1/24
+UNION ALL
+SELECT 'S_ESCL_COND',  COUNT(*) FROM SIEBEL.S_ESCL_COND  WHERE LAST_UPD > SYSDATE - 1/24
+UNION ALL
+SELECT 'S_ESCL_LINK',  COUNT(*) FROM SIEBEL.S_ESCL_LINK  WHERE LAST_UPD > SYSDATE - 1/24
+UNION ALL
+SELECT 'S_ACTION_DEFN',COUNT(*) FROM SIEBEL.S_ACTION_DEFN WHERE LAST_UPD > SYSDATE - 1/24
+UNION ALL
+SELECT 'S_ACTION_ARG', COUNT(*) FROM SIEBEL.S_ACTION_ARG  WHERE LAST_UPD > SYSDATE - 1/24;
 
-        fnLog("| GET PROFILE...");
-        ctx.bs.workflowProcessManager.InvokeMethod("RunProcess", ctx.ps.psWpmSyncIn, ctx.ps.psWpmSyncOut);
+-- 3. Podgląd, czy w S_ESCL_RULE zmieniały się wyłącznie polisy Task AI
+SELECT ROW_ID, NAME, LAST_UPD FROM SIEBEL.S_ESCL_RULE WHERE LAST_UPD > SYSDATE - 1/24;
+```
 
-        // Pobieramy RespBody korzystając z długiej ścieżki potwierdzonej w logach (GET)
-        psRestBody = getDeepChild(ctx.ps.psWpmSyncOut, ["RestResponse", "ListOfRes15ProfileManagementAPI:res", "Resp200", "ListOfRespBody", "RespBody"]);
+**Weryfikacja:**
+* Potwierdź wybrany timestamp jednym zapytaniem `SELECT ... AS OF TIMESTAMP TO_TIMESTAMP(...)` na `S_ESCL_RULE`, aby upewnić się, że zwraca pierwotne `ROW_ID` i `GROUP_ID` (np. `1-18QND`).
+* Jeśli `S_ACTION_DEFN` lub `S_ACTION_ARG` mają licznik większy niż `0`, dopisz je do Kroku 2.
 
-        // --- SCENARIUSZ A: PROFIL ISTNIEJE ---
-        if (psRestBody !== null) {
-            fnLog("| Profile found! Przechodze do weryfikacji powiazan (PATCH)...");
-            
-            sProfileId = psRestBody.GetProperty("id");
-            psRelatedParties = psRestBody.GetChild(0); // ListOfrelatedParties
-            
-            if (psRelatedParties) {
-                for (var j = 0; j < psRelatedParties.GetChildCount(); j++) {
-                    var party = psRelatedParties.GetChild(j);
-                    if (party.GetProperty("entityReferredType") === "Customer" && party.GetProperty("role") === "adminCompany") {
-                        sAccountContactIntegrationIdFromProfile = party.GetProperty("id");
-                    }
-                }
-            }
+---
 
-            if (sAccountContactIntegrationIdFromProfile === accountIntId) {
-                // 100% poprawności - wystarczy upewnić się, że Siebel ma to zapisane
-                fnLog("| Firma jest poprawnie przypisana. Aktualizuje BC...");
-                bcContact.SetFieldValue("TMO Profile Id", sProfileId);
-                bcContact.SetFieldValue("TMO Multiparty Company", sAccountContactIntegrationIdFromProfile);
-                bcContact.WriteRecord();
-            } else {
-                // PATCH - Brakuje powiązania profilu z konkretną firmą
-                fnLog("| PATCH PROFILE - Add Related Parties...");
-                ctx.ps.psWpmPatchIn = ctx.app.NewPropertySet();
-                ctx.ps.psWpmPatchOut = ctx.app.NewPropertySet();
+## Krok 2: Włączenie `ROW MOVEMENT` i wykonanie `FLASHBACK TABLE`
 
-                propertySetter(ctx.ps.psWpmPatchIn, [
-                    { name: "Account Integration Id", value: accountIntId },
-                    { name: "Entity Referred Type", value: "Customer" },
-                    { name: "Role", value: "adminCompany" },
-                    { name: "Profile Id", value: sProfileId },
-                    { name: "Input Integration Object", value: "Req6ProfileManagementAPI:body" },
-                    { name: "ProcessName", value: "TMO profileManagementAddRelParties MAPI" }
-                ]);
+Podmień datę i godzinę na zweryfikowany znacznik czasu sprzed usunięcia polis (zgodnie ze strefą czasową z Kroku 1).
 
-                ctx.bs.workflowProcessManager.InvokeMethod("RunProcess", ctx.ps.psWpmPatchIn, ctx.ps.psWpmPatchOut);
+```sql
+ALTER TABLE SIEBEL.S_ESCL_GROUP ENABLE ROW MOVEMENT;
+ALTER TABLE SIEBEL.S_ESCL_RULE  ENABLE ROW MOVEMENT;
+ALTER TABLE SIEBEL.S_ESCL_COND  ENABLE ROW MOVEMENT;
+ALTER TABLE SIEBEL.S_ESCL_LINK  ENABLE ROW MOVEMENT;
 
-                if (ctx.ps.psWpmPatchOut.GetProperty("Error Code") !== "") {
-                    ctx.app.RaiseErrorText("Blad synchronizacji (PATCH). Brak mozliwosci przypisania firmy do istniejacego profilu.");
-                } else {
-                    sAccountContactIntegrationIdFromProfile = accountIntId;
-                    bcContact.SetFieldValue("TMO Profile Id", sProfileId);
-                    bcContact.SetFieldValue("TMO Multiparty Company", accountIntId);
-                    bcContact.WriteRecord();
-                }
-            }
-        } 
-        // --- SCENARIUSZ B: PROFIL NIE ISTNIEJE (Tworzymy - POST) ---
-        else {
-            fnLog("| Profile not found! Odpalam POST /profiles (CREATE)...");
-            
-            ctx.ps.psWpmPostIn = ctx.app.NewPropertySet();
-            ctx.ps.psWpmPostOut = ctx.app.NewPropertySet();
+-- Jeśli zmieniałeś też akcje, odkomentuj poniższe dwie linie i dopisz je do FLASHBACK TABLE:
+-- ALTER TABLE SIEBEL.S_ACTION_DEFN ENABLE ROW MOVEMENT;
+-- ALTER TABLE SIEBEL.S_ACTION_ARG  ENABLE ROW MOVEMENT;
 
-            var convertedLoginMethod = convertLICLangToHAL(ctx, loginMethod);
+FLASHBACK TABLE
+  SIEBEL.S_ESCL_GROUP,
+  SIEBEL.S_ESCL_RULE,
+  SIEBEL.S_ESCL_COND,
+  SIEBEL.S_ESCL_LINK
+TO TIMESTAMP TO_TIMESTAMP('2026-12-02 22:05:00', 'YYYY-MM-DD HH24:MI:SS');
+```
 
-            propertySetter(ctx.ps.psWpmPostIn, [
-                { name: "Input_ACCOUNT_INT_ID", value: accountIntId },
-                { name: "Input_CONTACT_INT_ID", value: contactId },
-                { name: "Input_CONTACT_LOGIN_SSO", value: ssoLogin },
-                { name: "Input_CONTACT_OTP_MSISDN", value: otpMsisdn },
-                { name: "Input_CONTACT_NAME", value: firstName },
-                { name: "Input_CONTACT_LASTNAME", value: lastName },
-                { name: "Input_CONTACT_LOGINMETHOD", value: convertedLoginMethod },
-                { name: "ProcessName", value: "TMO profileManagementCreate MAPI" }
-            ]);
+**Weryfikacja:**
+* Oracle zwraca komunikat `Flashback complete.` bez błędów (`ORA-01031`, `ORA-01466`, `ORA-01555`).
+* Ponowne zapytanie `SELECT ROW_ID, NAME, GROUP_ID FROM SIEBEL.S_ESCL_RULE WHERE NAME LIKE '%Task AI%';` zwraca pierwotne `ROW_ID` i `GROUP_ID`.
 
-            ctx.bs.workflowProcessManager.InvokeMethod("RunProcess", ctx.ps.psWpmPostIn, ctx.ps.psWpmPostOut);
+---
 
-            // Parsujemy wynik POST (Tutaj API odpowiada krótszą ścieżką - bez ListOfRes...)
-            var postRespBody = getDeepChild(ctx.ps.psWpmPostOut, ["RestResponse", "RespBody"]);
+## Krok 3: Wyłączenie `ROW MOVEMENT`, weryfikacja kolejek i `WorkMon`
 
-            if (postRespBody !== null) {
-                sProfileId = postRespBody.GetProperty("id");
-                psRelatedParties = postRespBody.GetChild(0);
+Po przywróceniu tabel wyłącz `ROW MOVEMENT` i sprawdź, czy w tabelach kolejki/stanów nie zostały osierocone wpisy po tymczasowych `RULE_ID`.
 
-                if (psRelatedParties) {
-                    for (var k = 0; k < psRelatedParties.GetChildCount(); k++) {
-                        var createdParty = psRelatedParties.GetChild(k);
-                        if (createdParty.GetProperty("entityReferredType") === "Customer" && createdParty.GetProperty("role") === "adminCompany") {
-                            sAccountContactIntegrationIdFromProfile = createdParty.GetProperty("id");
-                        }
-                    }
-                }
+```sql
+ALTER TABLE SIEBEL.S_ESCL_GROUP DISABLE ROW MOVEMENT;
+ALTER TABLE SIEBEL.S_ESCL_RULE  DISABLE ROW MOVEMENT;
+ALTER TABLE SIEBEL.S_ESCL_COND  DISABLE ROW MOVEMENT;
+ALTER TABLE SIEBEL.S_ESCL_LINK  DISABLE ROW MOVEMENT;
 
-                if (sAccountContactIntegrationIdFromProfile === accountIntId) {
-                    bcContact.SetFieldValue("TMO Profile Id", sProfileId);
-                    bcContact.SetFieldValue("TMO Multiparty Company", sAccountContactIntegrationIdFromProfile);
-                    bcContact.WriteRecord();
-                } else {
-                    ctx.app.RaiseErrorText("Niezgodnosc Account Integration Id zwroconego po procedurze POST.");
-                }
-            } else {
-                 ctx.app.RaiseErrorText("Blad zewnetrznego API podczas tworzenia Profilu Cyfrowego. Pusta odpowiedz.");
-            }
-        }
+-- Sprawdzenie, czy nie zostały osierocone wpisy w kolejce
+SELECT COUNT(*) FROM SIEBEL.S_ESCL_STATE WHERE RULE_ID NOT IN (SELECT ROW_ID FROM SIEBEL.S_ESCL_RULE);
+SELECT COUNT(*) FROM SIEBEL.S_ESCL_REQ   WHERE RULE_ID NOT IN (SELECT ROW_ID FROM SIEBEL.S_ESCL_RULE);
+```
 
-        // Zwracamy wyliczone zmienne dla obiektu VBC
-        result.profileId = sProfileId;
-        result.multipartyCompany = sAccountContactIntegrationIdFromProfile;
+### Triggery i Workflow Monitor Agent (`WorkMon`)
+* **Jeśli po usunięciu polis NIE uruchamiałeś `GenTrig`:** obecne triggery w bazie nadal wskazują na stare `ROW_ID` i `GROUP_ID`, więc po cofnięciu tabel znów będą spójne — wystarczy zrestartować komponent `WorkMon`.
+* **Jeśli `GenTrig` był uruchamiany w międzyczasie:** uruchom ponownie zadanie **Generate Triggers** (`EXEC=TRUE`, `Remove=TRUE`), a następnie jeszcze raz z `EXEC=TRUE`, `Remove=FALSE`, i zrestartuj `WorkMon`.
 
-    } catch (e) {
-        var sErrorMsg = (e.errText) ? e.errText : e.toString();
-        fnLog("ERROR in SyncOnePortalProfile: " + sErrorMsg);
-        throw e;
-    } finally {
-        fnLog("--------------------------------------------------");
-        fnLog("| SYNC ONE PORTAL PROFILE - STOP                 |");
-        fnLog("--------------------------------------------------");
-    }
-
-    return result;
-}
+**Weryfikacja końcowa:**
+* W UI Siebla (**Administration - Business Process → Workflow Policies**) wszystkie 6 polis wyświetla komplet warunków i akcji.
+* W `S_ESCL_STATE` oraz `S_ESCL_REQ` nie ma osieroconych rekordów.
