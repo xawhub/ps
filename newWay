@@ -1,46 +1,103 @@
-# Przywracanie Workflow Policies w Sieblu (Oracle `FLASHBACK TABLE`)
+# Przywracanie Workflow Policies w Sieblu (Oracle Flashback)
 
-Instrukcja krok po kroku, jak cofnąć wyłącznie tabele Workflow Policies (`S_ESCL_*`) do wybranego momentu w czasie przy użyciu Oracle `FLASHBACK TABLE` z poziomu użytkownika `SIEBEL` — bez udziału DBA i bez cofania całej bazy danych.
+Zaktualizowana instrukcja krok po kroku, jak z poziomu użytkownika `SIEBEL` zlokalizować dokładny moment usunięcia polis w UNDO i cofnąć tabele Workflow Policies (`S_ESCL_*`) bez udziału DBA i bez cofania całej bazy.
 
-> **Uwaga:** Workflow Policies to dane administracyjne, a nie obiekty Repozytorium. Cofnięcie tabel `S_ESCL_*` nie naruszy Repozytorium ani Workspaces.  
-> Polecenie `FLASHBACK TABLE` przywraca **wszystkie** wiersze w wymienionych tabelach do wskazanego znacznika czasu, zakłada krótką blokadę na tabelach i wykonuje automatyczny `COMMIT`. Zrób to przed wygaśnięciem okna `UNDO_RETENTION`.
+> **Dlaczego nie sprawdzamy `LAST_UPD`?**  
+> Kolumna `LAST_UPD` nie pokaże usuniętych rekordów (`DELETE`), a dodatkowo Siebel zapisuje ją w UTC, podczas gdy `SYSDATE` w Oracle używa czasu serwera bazy. Zamiast tego odpytujemy bezpośrednio historię w UNDO przez `VERSIONS BETWEEN`, która zwraca operacje `I` (Insert), `U` (Update) i `D` (Delete) dokładnie według zegara bazy.
+
+> **Ważne przed startem:**  
+> * Workflow Policies to dane administracyjne — cofnięcie tabel `S_ESCL_*` nie narusza Repozytorium ani Workspaces.  
+> * `FLASHBACK TABLE` cofa **całe** wymienione tabele i wykonuje automatyczny `COMMIT`. Działaj sprawnie, zanim wygaśnie `UNDO_RETENTION`.
 
 ---
 
-## Krok 1: Sprawdzenie czasu serwera bazy i zmian w tabelach
+## Krok 1: Sprawdzenie faktycznych zmian (`I` / `U` / `D`) w UNDO
 
-Najpierw sprawdź dokładny czas serwera bazy (strefa czasowa bazy może się różnić od czasu lokalnego) oraz upewnij się, czy nikt inny nie modyfikował tabel polis w ostatniej godzinie.
+Zaznacz poniższe zapytanie i uruchom je (w VS Code: **Ctrl+Enter**). Pokaże ono, w których dokładnie tabelach zaszły operacje w ostatnich 60 minutach oraz kiedy nastąpiła pierwsza zmiana (`FIRST_CHANGE`).
 
 ```sql
--- 1. Dokładny czas bazy (do podstawienia w TO_TIMESTAMP)
-SELECT TO_CHAR(SYSTIMESTAMP, 'YYYY-MM-DD HH24:MI:SS TZR') AS DB_TIME FROM DUAL;
+-- 1. Wykaz operacji I / U / D w tabelach polis w ostatnich 60 minutach
+SELECT 'S_ESCL_GROUP' AS TBL, VERSIONS_OPERATION AS OP,
+       COUNT(*) AS CNT, TO_CHAR(MIN(VERSIONS_STARTTIME), 'YYYY-MM-DD HH24:MI:SS') AS FIRST_CHANGE
+FROM SIEBEL.S_ESCL_GROUP VERSIONS BETWEEN TIMESTAMP (SYSTIMESTAMP - INTERVAL '60' MINUTE) AND SYSTIMESTAMP
+WHERE VERSIONS_OPERATION IS NOT NULL
+GROUP BY VERSIONS_OPERATION
+UNION ALL
+SELECT 'S_ESCL_RULE', VERSIONS_OPERATION, COUNT(*), TO_CHAR(MIN(VERSIONS_STARTTIME), 'YYYY-MM-DD HH24:MI:SS')
+FROM SIEBEL.S_ESCL_RULE VERSIONS BETWEEN TIMESTAMP (SYSTIMESTAMP - INTERVAL '60' MINUTE) AND SYSTIMESTAMP
+WHERE VERSIONS_OPERATION IS NOT NULL
+GROUP BY VERSIONS_OPERATION
+UNION ALL
+SELECT 'S_ESCL_COND', VERSIONS_OPERATION, COUNT(*), TO_CHAR(MIN(VERSIONS_STARTTIME), 'YYYY-MM-DD HH24:MI:SS')
+FROM SIEBEL.S_ESCL_COND VERSIONS BETWEEN TIMESTAMP (SYSTIMESTAMP - INTERVAL '60' MINUTE) AND SYSTIMESTAMP
+WHERE VERSIONS_OPERATION IS NOT NULL
+GROUP BY VERSIONS_OPERATION
+UNION ALL
+SELECT 'S_ESCL_LINK', VERSIONS_OPERATION, COUNT(*), TO_CHAR(MIN(VERSIONS_STARTTIME), 'YYYY-MM-DD HH24:MI:SS')
+FROM SIEBEL.S_ESCL_LINK VERSIONS BETWEEN TIMESTAMP (SYSTIMESTAMP - INTERVAL '60' MINUTE) AND SYSTIMESTAMP
+WHERE VERSIONS_OPERATION IS NOT NULL
+GROUP BY VERSIONS_OPERATION
+UNION ALL
+SELECT 'S_ACTION_DEFN', VERSIONS_OPERATION, COUNT(*), TO_CHAR(MIN(VERSIONS_STARTTIME), 'YYYY-MM-DD HH24:MI:SS')
+FROM SIEBEL.S_ACTION_DEFN VERSIONS BETWEEN TIMESTAMP (SYSTIMESTAMP - INTERVAL '60' MINUTE) AND SYSTIMESTAMP
+WHERE VERSIONS_OPERATION IS NOT NULL
+GROUP BY VERSIONS_OPERATION
+UNION ALL
+SELECT 'S_ACTION_ARG', VERSIONS_OPERATION, COUNT(*), TO_CHAR(MIN(VERSIONS_STARTTIME), 'YYYY-MM-DD HH24:MI:SS')
+FROM SIEBEL.S_ACTION_ARG VERSIONS BETWEEN TIMESTAMP (SYSTIMESTAMP - INTERVAL '60' MINUTE) AND SYSTIMESTAMP
+WHERE VERSIONS_OPERATION IS NOT NULL
+GROUP BY VERSIONS_OPERATION;
+```
 
--- 2. Sprawdzenie, które tabele polis były modyfikowane w ostatnich 60 minutach
-SELECT 'S_ESCL_GROUP' AS TBL, COUNT(*) AS CNT FROM SIEBEL.S_ESCL_GROUP WHERE LAST_UPD > SYSDATE - 1/24
-UNION ALL
-SELECT 'S_ESCL_RULE',  COUNT(*) FROM SIEBEL.S_ESCL_RULE  WHERE LAST_UPD > SYSDATE - 1/24
-UNION ALL
-SELECT 'S_ESCL_COND',  COUNT(*) FROM SIEBEL.S_ESCL_COND  WHERE LAST_UPD > SYSDATE - 1/24
-UNION ALL
-SELECT 'S_ESCL_LINK',  COUNT(*) FROM SIEBEL.S_ESCL_LINK  WHERE LAST_UPD > SYSDATE - 1/24
-UNION ALL
-SELECT 'S_ACTION_DEFN',COUNT(*) FROM SIEBEL.S_ACTION_DEFN WHERE LAST_UPD > SYSDATE - 1/24
-UNION ALL
-SELECT 'S_ACTION_ARG', COUNT(*) FROM SIEBEL.S_ACTION_ARG  WHERE LAST_UPD > SYSDATE - 1/24;
+*(Jeśli przy `'60'` dostaniesz `ORA-01555` lub `ORA-08180`, zmniejsz interwał do `'45'` lub `'40'`.)*
 
--- 3. Podgląd, czy w S_ESCL_RULE zmieniały się wyłącznie polisy Task AI
-SELECT ROW_ID, NAME, LAST_UPD FROM SIEBEL.S_ESCL_RULE WHERE LAST_UPD > SYSDATE - 1/24;
+Następnie sprawdź, czy modyfikacje w `S_ESCL_RULE` dotyczyły wyłącznie Twoich polis `Task AI`:
+
+```sql
+-- 2. Podgląd konkretnych rekordów zmienionych w S_ESCL_RULE
+SELECT VERSIONS_OPERATION AS OP,
+       ROW_ID,
+       NAME,
+       GROUP_ID,
+       TO_CHAR(VERSIONS_STARTTIME, 'YYYY-MM-DD HH24:MI:SS') AS CHANGE_TIME
+FROM SIEBEL.S_ESCL_RULE VERSIONS BETWEEN TIMESTAMP (SYSTIMESTAMP - INTERVAL '60' MINUTE) AND SYSTIMESTAMP
+WHERE VERSIONS_OPERATION IS NOT NULL
+ORDER BY VERSIONS_STARTTIME, NAME;
 ```
 
 **Weryfikacja:**
-* Potwierdź wybrany timestamp jednym zapytaniem `SELECT ... AS OF TIMESTAMP TO_TIMESTAMP(...)` na `S_ESCL_RULE`, aby upewnić się, że zwraca pierwotne `ROW_ID` i `GROUP_ID` (np. `1-18QND`).
-* Jeśli `S_ACTION_DEFN` lub `S_ACTION_ARG` mają licznik większy niż `0`, dopisz je do Kroku 2.
+* Zanotuj najwcześniejszą godzinę z kolumny `FIRST_CHANGE` / `CHANGE_TIME` i **odejmij od niej 1–2 minuty** — to będzie Twój docelowy timestamp.
+* Zanotuj, które tabele pojawiły się w wyniku pierwszego zapytania (czy były też zmiany w `S_ACTION_DEFN` / `S_ACTION_ARG`).
+* Jeśli w drugim zapytaniu widzisz zmiany wyłącznie na swoich polisach `Task AI`, przejdź do **Kroku 2**. Jeśli ktoś ruszał inne polisy, przejdź od razu do **Planu awaryjnego** na dole pliku.
 
 ---
 
-## Krok 2: Włączenie `ROW MOVEMENT` i wykonanie `FLASHBACK TABLE`
+## Krok 2: Weryfikacja docelowego timestampu (tylko odczyt)
 
-Podmień datę i godzinę na zweryfikowany znacznik czasu sprzed usunięcia polis (zgodnie ze strefą czasową z Kroku 1).
+Podstaw wyliczony timestamp (1–2 minuty przed `FIRST_CHANGE`) w poniższym zapytaniu i sprawdź, czy zwraca pierwotny stan polis wraz z warunkami i akcjami:
+
+```sql
+-- Podmień datę i godzinę na timestamp sprzed FIRST_CHANGE
+SELECT r.ROW_ID,
+       r.NAME,
+       r.GROUP_ID,
+       (SELECT COUNT(*) FROM SIEBEL.S_ESCL_COND AS OF TIMESTAMP TO_TIMESTAMP('2026-12-02 22:15:00', 'YYYY-MM-DD HH24:MI:SS') c WHERE c.RULE_ID = r.ROW_ID) AS COND_CNT,
+       (SELECT COUNT(*) FROM SIEBEL.S_ESCL_LINK AS OF TIMESTAMP TO_TIMESTAMP('2026-12-02 22:15:00', 'YYYY-MM-DD HH24:MI:SS') l WHERE l.RULE_ID = r.ROW_ID) AS ACTN_CNT
+FROM SIEBEL.S_ESCL_RULE AS OF TIMESTAMP TO_TIMESTAMP('2026-12-02 22:15:00', 'YYYY-MM-DD HH24:MI:SS') r
+WHERE r.NAME LIKE '%Task AI%'
+ORDER BY r.NAME;
+```
+
+**Weryfikacja:**
+* Widzisz wszystkie 6 polis `TMO Task AI%` ze starymi `ROW_ID`, pierwotnym `GROUP_ID` (`1-18QND`) oraz niezerowymi licznikami `COND_CNT` i `ACTN_CNT`.
+
+---
+
+## Krok 3: Cofnięcie tabel przez `FLASHBACK TABLE`
+
+Podstaw zweryfikowany timestamp z Kroku 2. Jeśli w Kroku 1 pojawiły się też `S_ACTION_DEFN` lub `S_ACTION_ARG`, odkomentuj je i dopisz do listy w `FLASHBACK TABLE`.
+
+> **Wskazówka dla VS Code:** Zaznacz cały poniższy blok (od pierwszego `ALTER TABLE` do średnika po `FLASHBACK TABLE`) i uruchom go jako skrypt klawiszem **F5 (Run Script)** — nie `Ctrl+Enter`, bo `Ctrl+Enter` uruchamia tylko jedną instrukcję pod kursorem.
 
 ```sql
 ALTER TABLE SIEBEL.S_ESCL_GROUP ENABLE ROW MOVEMENT;
@@ -48,7 +105,7 @@ ALTER TABLE SIEBEL.S_ESCL_RULE  ENABLE ROW MOVEMENT;
 ALTER TABLE SIEBEL.S_ESCL_COND  ENABLE ROW MOVEMENT;
 ALTER TABLE SIEBEL.S_ESCL_LINK  ENABLE ROW MOVEMENT;
 
--- Jeśli zmieniałeś też akcje, odkomentuj poniższe dwie linie i dopisz je do FLASHBACK TABLE:
+-- Odkomentuj, jeśli w Kroku 1 były zmiany w tabelach akcji:
 -- ALTER TABLE SIEBEL.S_ACTION_DEFN ENABLE ROW MOVEMENT;
 -- ALTER TABLE SIEBEL.S_ACTION_ARG  ENABLE ROW MOVEMENT;
 
@@ -57,34 +114,92 @@ FLASHBACK TABLE
   SIEBEL.S_ESCL_RULE,
   SIEBEL.S_ESCL_COND,
   SIEBEL.S_ESCL_LINK
-TO TIMESTAMP TO_TIMESTAMP('2026-12-02 22:05:00', 'YYYY-MM-DD HH24:MI:SS');
+TO TIMESTAMP TO_TIMESTAMP('2026-12-02 22:15:00', 'YYYY-MM-DD HH24:MI:SS');
 ```
 
 **Weryfikacja:**
-* Oracle zwraca komunikat `Flashback complete.` bez błędów (`ORA-01031`, `ORA-01466`, `ORA-01555`).
-* Ponowne zapytanie `SELECT ROW_ID, NAME, GROUP_ID FROM SIEBEL.S_ESCL_RULE WHERE NAME LIKE '%Task AI%';` zwraca pierwotne `ROW_ID` i `GROUP_ID`.
+* W zakładce **Script Output** pojawiły się komunikaty `Table altered.` oraz `Flashback complete.` bez błędów Oracle.
+* Bieżący `SELECT ROW_ID, NAME, GROUP_ID FROM SIEBEL.S_ESCL_RULE WHERE NAME LIKE '%Task AI%';` zwraca pierwotne `ROW_ID` i `GROUP_ID` (`1-18QND`).
 
 ---
 
-## Krok 3: Wyłączenie `ROW MOVEMENT`, weryfikacja kolejek i `WorkMon`
+## Krok 4: Sprzątanie, kolejki, triggery i `WorkMon`
 
-Po przywróceniu tabel wyłącz `ROW MOVEMENT` i sprawdź, czy w tabelach kolejki/stanów nie zostały osierocone wpisy po tymczasowych `RULE_ID`.
+Wyłącz `ROW MOVEMENT` (zaznacz blok i uruchom przez **F5**) oraz sprawdź, czy po tymczasowych ID polis nie zostały osierocone wpisy w kolejkach `S_ESCL_STATE` / `S_ESCL_REQ`:
 
 ```sql
 ALTER TABLE SIEBEL.S_ESCL_GROUP DISABLE ROW MOVEMENT;
 ALTER TABLE SIEBEL.S_ESCL_RULE  DISABLE ROW MOVEMENT;
 ALTER TABLE SIEBEL.S_ESCL_COND  DISABLE ROW MOVEMENT;
 ALTER TABLE SIEBEL.S_ESCL_LINK  DISABLE ROW MOVEMENT;
+-- Jeśli włączałeś je w Kroku 3:
+-- ALTER TABLE SIEBEL.S_ACTION_DEFN DISABLE ROW MOVEMENT;
+-- ALTER TABLE SIEBEL.S_ACTION_ARG  DISABLE ROW MOVEMENT;
 
--- Sprawdzenie, czy nie zostały osierocone wpisy w kolejce
-SELECT COUNT(*) FROM SIEBEL.S_ESCL_STATE WHERE RULE_ID NOT IN (SELECT ROW_ID FROM SIEBEL.S_ESCL_RULE);
-SELECT COUNT(*) FROM SIEBEL.S_ESCL_REQ   WHERE RULE_ID NOT IN (SELECT ROW_ID FROM SIEBEL.S_ESCL_RULE);
+-- Sprawdzenie osieroconych wpisów w kolejce i tabeli stanów
+SELECT COUNT(*) AS ORPHAN_STATE FROM SIEBEL.S_ESCL_STATE WHERE RULE_ID NOT IN (SELECT ROW_ID FROM SIEBEL.S_ESCL_RULE);
+SELECT COUNT(*) AS ORPHAN_REQ   FROM SIEBEL.S_ESCL_REQ   WHERE RULE_ID NOT IN (SELECT ROW_ID FROM SIEBEL.S_ESCL_RULE);
 ```
 
-### Triggery i Workflow Monitor Agent (`WorkMon`)
-* **Jeśli po usunięciu polis NIE uruchamiałeś `GenTrig`:** obecne triggery w bazie nadal wskazują na stare `ROW_ID` i `GROUP_ID`, więc po cofnięciu tabel znów będą spójne — wystarczy zrestartować komponent `WorkMon`.
-* **Jeśli `GenTrig` był uruchamiany w międzyczasie:** uruchom ponownie zadanie **Generate Triggers** (`EXEC=TRUE`, `Remove=TRUE`), a następnie jeszcze raz z `EXEC=TRUE`, `Remove=FALSE`, i zrestartuj `WorkMon`.
+Jeśli któryś z liczników `ORPHAN_*` jest większy niż `0`, wyczyść osierocone wiersze:
+
+```sql
+DELETE FROM SIEBEL.S_ESCL_STATE WHERE RULE_ID NOT IN (SELECT ROW_ID FROM SIEBEL.S_ESCL_RULE);
+DELETE FROM SIEBEL.S_ESCL_REQ   WHERE RULE_ID NOT IN (SELECT ROW_ID FROM SIEBEL.S_ESCL_RULE);
+COMMIT;
+```
+
+### Triggery (`GenTrig`) i Workflow Monitor Agent (`WorkMon`)
+1. **Jeśli po usunięciu polis NIE uruchamiałeś `GenTrig`:** istniejące triggery w bazie nadal wskazują na pierwotne `ROW_ID` i `GROUP_ID` — wystarczy zrestartować komponent `WorkMon` dla grupy `TMO Task AI`.
+2. **Jeśli uruchamiałeś `GenTrig` w międzyczasie:** puść zadanie **Generate Triggers** (`EXEC=TRUE`, `Remove=TRUE`), a po zakończeniu jeszcze raz (`EXEC=TRUE`, `Remove=FALSE`), po czym zrestartuj `WorkMon`.
 
 **Weryfikacja końcowa:**
-* W UI Siebla (**Administration - Business Process → Workflow Policies**) wszystkie 6 polis wyświetla komplet warunków i akcji.
-* W `S_ESCL_STATE` oraz `S_ESCL_REQ` nie ma osieroconych rekordów.
+* W UI Siebla (**Administration - Business Process → Workflow Policies**) wszystkie 6 polis `TMO Task AI%` wyświetla komplet warunków i akcji.
+* Po wywołaniu testowej zmiany na rekordzie wpis trafia do `S_ESCL_REQ` i zostaje przetworzony przez `WorkMon`.
+
+---
+
+## Plan awaryjny: brak uprawnień do `FLASHBACK TABLE` (`ORA-01031`) lub inne równoległe zmiany
+
+Jeśli nie możesz użyć `FLASHBACK TABLE`, najpierw natychmiast zabezpiecz dane z Flashback Query w tabelach tymczasowych (zanim wygaśnie UNDO), a potem podmień wyłącznie polisy `Task AI` w jednej transakcji:
+
+```sql
+-- 1. Natychmiastowy zrzut danych z Flashback Query (podmień timestamp na ten z Kroku 2)
+CREATE TABLE TMP_BK_ESCL_RULE AS
+SELECT * FROM SIEBEL.S_ESCL_RULE AS OF TIMESTAMP TO_TIMESTAMP('2026-12-02 22:15:00', 'YYYY-MM-DD HH24:MI:SS')
+WHERE NAME LIKE '%Task AI%';
+
+CREATE TABLE TMP_BK_ESCL_GROUP AS
+SELECT * FROM SIEBEL.S_ESCL_GROUP AS OF TIMESTAMP TO_TIMESTAMP('2026-12-02 22:15:00', 'YYYY-MM-DD HH24:MI:SS')
+WHERE ROW_ID IN (SELECT GROUP_ID FROM TMP_BK_ESCL_RULE);
+
+CREATE TABLE TMP_BK_ESCL_COND AS
+SELECT * FROM SIEBEL.S_ESCL_COND AS OF TIMESTAMP TO_TIMESTAMP('2026-12-02 22:15:00', 'YYYY-MM-DD HH24:MI:SS')
+WHERE RULE_ID IN (SELECT ROW_ID FROM TMP_BK_ESCL_RULE);
+
+CREATE TABLE TMP_BK_ESCL_LINK AS
+SELECT * FROM SIEBEL.S_ESCL_LINK AS OF TIMESTAMP TO_TIMESTAMP('2026-12-02 22:15:00', 'YYYY-MM-DD HH24:MI:SS')
+WHERE RULE_ID IN (SELECT ROW_ID FROM TMP_BK_ESCL_RULE);
+```
+
+Po zweryfikowaniu, że `TMP_BK_ESCL_RULE` ma 6 wierszy, a `TMP_BK_ESCL_COND` i `TMP_BK_ESCL_LINK` mają komplet rekordów, podmień dane i zatwierdź po sprawdzeniu `SELECT`-em w tej samej sesji:
+
+```sql
+-- 2. Podmiana wyłącznie polis Task AI (uruchom bez COMMIT i najpierw zweryfikuj)
+DELETE FROM SIEBEL.S_ESCL_COND WHERE RULE_ID IN (SELECT ROW_ID FROM SIEBEL.S_ESCL_RULE WHERE NAME LIKE '%Task AI%');
+DELETE FROM SIEBEL.S_ESCL_LINK WHERE RULE_ID IN (SELECT ROW_ID FROM SIEBEL.S_ESCL_RULE WHERE NAME LIKE '%Task AI%');
+DELETE FROM SIEBEL.S_ESCL_RULE WHERE NAME LIKE '%Task AI%';
+DELETE FROM SIEBEL.S_ESCL_GROUP WHERE NAME = 'TMO Task AI' AND ROW_ID NOT IN (SELECT GROUP_ID FROM SIEBEL.S_ESCL_RULE);
+
+INSERT INTO SIEBEL.S_ESCL_GROUP SELECT * FROM TMP_BK_ESCL_GROUP WHERE ROW_ID NOT IN (SELECT ROW_ID FROM SIEBEL.S_ESCL_GROUP);
+INSERT INTO SIEBEL.S_ESCL_RULE  SELECT * FROM TMP_BK_ESCL_RULE;
+INSERT INTO SIEBEL.S_ESCL_COND  SELECT * FROM TMP_BK_ESCL_COND;
+INSERT INTO SIEBEL.S_ESCL_LINK  SELECT * FROM TMP_BK_ESCL_LINK;
+
+-- Po weryfikacji SELECT-em zatwierdź i posprzątaj tabele tymczasowe:
+-- COMMIT;
+-- DROP TABLE TMP_BK_ESCL_LINK;
+-- DROP TABLE TMP_BK_ESCL_COND;
+-- DROP TABLE TMP_BK_ESCL_RULE;
+-- DROP TABLE TMP_BK_ESCL_GROUP;
+```
